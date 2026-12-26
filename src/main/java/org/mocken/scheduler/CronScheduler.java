@@ -1,13 +1,19 @@
 package org.mocken.scheduler;
 
+import com.cronutils.model.Cron;
 import com.cronutils.model.CronType;
 import com.cronutils.model.definition.CronDefinitionBuilder;
+import com.cronutils.model.field.CronFieldName;
 import com.cronutils.model.time.ExecutionTime;
 import com.cronutils.parser.CronParser;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.time.zone.ZoneOffsetTransition;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -35,7 +41,9 @@ import java.util.concurrent.TimeUnit;
  * interrupted.</li>
  * <li>reschedule: takes effect immediately, or after the current run.</li>
  * <li>A job whose expression has no further occurrence is stopped.</li>
- * <li>DST follows cron-utils: a time inside the spring gap may be skipped.</li>
+ * <li>DST, hour field starting with "*": follows real time.</li>
+ * <li>DST, fixed hours: a time in the spring gap runs shifted by the gap (02:30
+ * at 03:30), a doubled autumn time runs only the first time.</li>
  * </ul>
  */
 public final class CronScheduler {
@@ -73,8 +81,8 @@ public final class CronScheduler {
 		Objects.requireNonNull(zone, "zone");
 		Entry e = new Entry(job, cronType, zone);
 		e.expression = job.cronExpression();
-		e.executionTime = parse(e.expression, cronType); // outside the lock
-		Instant first = requireNext(e.executionTime, zone, e.expression);
+		e.schedule = parse(e.expression, cronType); // outside the lock
+		Instant first = requireNext(e.schedule, zone, e.expression);
 
 		synchronized (lock) {
 			ensureOpen();
@@ -107,7 +115,7 @@ public final class CronScheduler {
 			if (!e.stopped) {
 				return;
 			}
-			Instant next = requireNext(e.executionTime, e.zone, e.expression);
+			Instant next = requireNext(e.schedule, e.zone, e.expression);
 			e.stopped = false;
 			if (!e.running) {
 				arm(e, next);
@@ -115,12 +123,31 @@ public final class CronScheduler {
 		}
 	}
 
+	/** No further runs. A current run finishes and is not interrupted. */
 	public void stop(Long jobId) {
 		synchronized (lock) {
 			ensureOpen();
+			halt(requireEntry(jobId));
+		}
+	}
+
+	/**
+	 * Like {@link #stop(Long)}, but interrupts the current run if it is still
+	 * running after the given time. Returns immediately. Interruption is
+	 * cooperative: a job that ignores it keeps running.
+	 */
+	public void stop(Long jobId, long abortAfterMillis) {
+		if (abortAfterMillis < 0) {
+			throw new IllegalArgumentException("abortAfterMillis must not be negative");
+		}
+		synchronized (lock) {
+			ensureOpen();
 			Entry e = requireEntry(jobId);
-			e.stopped = true;
-			cancelTimer(e);
+			halt(e);
+			if (e.running) {
+				long run = e.runNumber; // never hits a later run
+				timer.schedule(() -> abort(e, run), abortAfterMillis, TimeUnit.MILLISECONDS);
+			}
 		}
 	}
 
@@ -132,12 +159,12 @@ public final class CronScheduler {
 			ensureOpen();
 			e = requireEntry(jobId);
 		}
-		ExecutionTime executionTime = parse(expression, e.cronType);
-		Instant next = requireNext(executionTime, e.zone, expression);
+		Schedule schedule = parse(expression, e.cronType);
+		Instant next = requireNext(schedule, e.zone, expression);
 		synchronized (lock) {
 			ensureOpen();
 			e.expression = expression;
-			e.executionTime = executionTime;
+			e.schedule = schedule;
 			if (!e.stopped && !e.running) {
 				arm(e, next);
 			}
@@ -177,6 +204,25 @@ public final class CronScheduler {
 	// ---- internals -------------------------------------------------------
 
 	/** Caller holds the lock. */
+	private void halt(Entry e) {
+		e.stopped = true;
+		cancelTimer(e);
+	}
+
+	private void abort(Entry e, long run) {
+		synchronized (lock) {
+			if (!e.running || e.runNumber != run) {
+				return;
+			}
+			if (e.worker != null) {
+				e.worker.interrupt();
+			} else {
+				e.abortRequested = true; // dispatched, but not yet started
+			}
+		}
+	}
+
+	/** Caller holds the lock. */
 	private void arm(Entry e, Instant due) {
 		cancelTimer(e);
 		e.due = due;
@@ -213,6 +259,8 @@ public final class CronScheduler {
 			}
 			e.timer = null;
 			e.running = true;
+			e.runNumber++;
+			e.abortRequested = false;
 			workers.execute(() -> execute(e));
 		}
 	}
@@ -220,16 +268,31 @@ public final class CronScheduler {
 	private void execute(Entry e) {
 		insideJob.set(true);
 		try {
+			synchronized (lock) {
+				if (e.abortRequested) {
+					return; // finally still runs
+				}
+				e.worker = Thread.currentThread();
+			}
 			e.job.run();
 		} catch (Throwable t) {
-			Thread.interrupted(); // the failure handler must not inherit an interrupt
+			release(e);
+			Thread.interrupted(); // logging must not inherit an interrupt
 			report(e, t);
 		} finally {
+			release(e);
 			try {
 				finish(e);
 			} catch (Throwable t) {
 				report(e, t);
 			}
+		}
+	}
+
+	/** After this, abort() cannot interrupt the thread anymore. */
+	private void release(Entry e) {
+		synchronized (lock) {
+			e.worker = null;
 		}
 	}
 
@@ -243,7 +306,7 @@ public final class CronScheduler {
 			Instant now = Instant.now();
 			Instant after = now.isAfter(e.due) ? now : e.due;
 			e.stopped = true; // remains so if there is no next occurrence
-			nextAfter(e.executionTime, e.zone, after).ifPresent(next -> {
+			nextAfter(e.schedule, e.zone, after).ifPresent(next -> {
 				e.stopped = false;
 				arm(e, next);
 			});
@@ -254,18 +317,40 @@ public final class CronScheduler {
 		LOG.log(System.Logger.Level.ERROR, "Job " + e.job.id() + " (" + e.job.name() + ") failed", failure);
 	}
 
-	private ExecutionTime parse(String expression, CronType type) {
+	private Schedule parse(String expression, CronType type) {
 		CronParser parser = parsers.computeIfAbsent(type,
 				t -> new CronParser(CronDefinitionBuilder.instanceDefinitionFor(t)));
-		return ExecutionTime.forCron(parser.parse(expression).validate());
+		Cron cron = parser.parse(expression).validate();
+		boolean everyHour = cron.retrieve(CronFieldName.HOUR).getExpression().asString().startsWith("*");
+		return new Schedule(ExecutionTime.forCron(cron), everyHour);
 	}
 
-	private static Optional<Instant> nextAfter(ExecutionTime time, ZoneId zone, Instant after) {
-		return time.nextExecution(after.atZone(zone)).map(java.time.ZonedDateTime::toInstant);
+	/** First occurrence strictly after the given instant, with DST handling. */
+	private static Optional<Instant> nextAfter(Schedule schedule, ZoneId zone, Instant after) {
+		if (schedule.everyHour()) { // interval jobs follow real time
+			return schedule.time().nextExecution(after.atZone(zone)).map(ZonedDateTime::toInstant);
+		}
+		// Fixed hours: calculate in local time, UTC serves as a calendar without gaps.
+		LocalDateTime start = LocalDateTime.ofInstant(after, zone);
+		ZoneOffsetTransition last = zone.getRules().previousTransition(after.plusNanos(1)); // includes "at"
+		if (last != null && Duration.between(last.getInstant(), after).toHours() < 2) {
+			start = start.minusHours(1); // just after a transition: also see shifted times
+		}
+		ZonedDateTime local = start.atZone(ZoneOffset.UTC);
+		Optional<ZonedDateTime> next;
+		while ((next = schedule.time().nextExecution(local)).isPresent()) {
+			local = next.get();
+			// gap: moved forward, overlap: the earlier instant
+			Instant real = ZonedDateTime.of(local.toLocalDateTime(), zone).toInstant();
+			if (real.isAfter(after)) {
+				return Optional.of(real);
+			}
+		}
+		return Optional.empty();
 	}
 
-	private static Instant requireNext(ExecutionTime time, ZoneId zone, String expression) {
-		return nextAfter(time, zone, Instant.now())
+	private static Instant requireNext(Schedule schedule, ZoneId zone, String expression) {
+		return nextAfter(schedule, zone, Instant.now())
 				.orElseThrow(() -> new IllegalArgumentException("Cron never fires: " + expression));
 	}
 
@@ -296,17 +381,23 @@ public final class CronScheduler {
 		return value;
 	}
 
+	private record Schedule(ExecutionTime time, boolean everyHour) {
+	}
+
 	private static final class Entry {
 		final AbstractJob<?> job;
 		final CronType cronType;
 		final ZoneId zone;
 		String expression;
-		ExecutionTime executionTime;
+		Schedule schedule;
 		Instant due;
 		ScheduledFuture<?> timer;
 		boolean running;
 		boolean stopped;
 		long token; // identifies the valid timer task
+		long runNumber;
+		Thread worker; // set while job.run() executes
+		boolean abortRequested;
 
 		Entry(AbstractJob<?> job, CronType cronType, ZoneId zone) {
 			this.job = job;

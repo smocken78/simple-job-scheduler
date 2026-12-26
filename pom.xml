@@ -10,6 +10,22 @@
 		<project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 		<junit.version>5.11.4</junit.version>
 	</properties>
+
+	<licenses>
+		<license>
+			<name>MIT License</name>
+			<url>https://opensource.org/licenses/MIT</url>
+			<distribution>repo</distribution>
+		</license>
+	</licenses>
+
+	<developers>
+		<developer>
+			<name>Stefan Mocken</name>
+			<email>smocken</email>
+		</developer>
+	</developers>
+
 	<dependencies>
 		<dependency>
 			<groupId>com.cronutils</groupId>
@@ -36,9 +52,9 @@
 			<plugin>
 				<groupId>org.apache.maven.plugins</groupId>
 				<artifactId>maven-surefire-plugin</artifactId>
-				<version>3.5.2</version>
+				<version>3.7.0</version>
 				<configuration>
-				    <reuseForks>false</reuseForks>
+					<reuseForks>false</reuseForks>
 					<useModulePath>false</useModulePath>
 				</configuration>
 			</plugin>
