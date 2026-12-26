@@ -39,6 +39,8 @@ import java.util.concurrent.TimeUnit;
  * execution are skipped. Missed occurrences are not replayed.</li>
  * <li>stop: no further runs; a current run finishes and is not
  * interrupted.</li>
+ * <li>remove: like stop, and the job is unloaded. While its current run is
+ * still active, the id cannot be registered again.</li>
  * <li>reschedule: takes effect immediately, or after the current run.</li>
  * <li>A job whose expression has no further occurrence is stopped.</li>
  * <li>DST, hour field starting with "*": follows real time.</li>
@@ -86,7 +88,11 @@ public final class CronScheduler {
 
 		synchronized (lock) {
 			ensureOpen();
-			if (entries.putIfAbsent(job.id(), e) != null) {
+			Entry existing = entries.putIfAbsent(job.id(), e);
+			if (existing != null) {
+				if (existing.removed) {
+					throw new IllegalStateException("Removed job is still running: " + job.id());
+				}
 				throw new IllegalArgumentException("Job already registered: " + job.id());
 			}
 			arm(e, first);
@@ -96,14 +102,14 @@ public final class CronScheduler {
 	/** All jobs, ordered by id. */
 	public List<JobSnapshot> jobs() {
 		synchronized (lock) {
-			return entries.values().stream().sorted(Comparator.comparing((Entry e) -> e.job.id()))
-					.map(CronScheduler::snapshotOf).toList();
+			return entries.values().stream().filter(e -> !e.removed)
+					.sorted(Comparator.comparing((Entry e) -> e.job.id())).map(CronScheduler::snapshotOf).toList();
 		}
 	}
 
 	public Optional<JobSnapshot> snapshot(Long jobId) {
 		synchronized (lock) {
-			return Optional.ofNullable(entries.get(jobId)).map(CronScheduler::snapshotOf);
+			return Optional.ofNullable(entries.get(jobId)).filter(e -> !e.removed).map(CronScheduler::snapshotOf);
 		}
 	}
 
@@ -151,6 +157,28 @@ public final class CronScheduler {
 		}
 	}
 
+	/**
+	 * Unloads a job: no further runs, and it is no longer listed. A current run
+	 * finishes and is not interrupted. The id is free once that run has ended.
+	 */
+	public void remove(Long jobId) {
+		synchronized (lock) {
+			ensureOpen();
+			discard(requireEntry(jobId));
+		}
+	}
+
+	/**
+	 * Like {@link #remove(Long)}, but interrupts the current run if it is still
+	 * running after the given time. See {@link #stop(Long, long)}.
+	 */
+	public void remove(Long jobId, long abortAfterMillis) {
+		synchronized (lock) {
+			stop(jobId, abortAfterMillis); // validates, halts, schedules the abort
+			discard(requireEntry(jobId));
+		}
+	}
+
 	/** A stopped job stays stopped and uses the new expression after start. */
 	public void reschedule(Long jobId, String newExpression) {
 		String expression = requireText(newExpression, "newExpression");
@@ -163,6 +191,9 @@ public final class CronScheduler {
 		Instant next = requireNext(schedule, e.zone, expression);
 		synchronized (lock) {
 			ensureOpen();
+			if (requireEntry(jobId) != e) {
+				throw new IllegalArgumentException("Job was replaced meanwhile: " + jobId);
+			}
 			e.expression = expression;
 			e.schedule = schedule;
 			if (!e.stopped && !e.running) {
@@ -207,6 +238,16 @@ public final class CronScheduler {
 	private void halt(Entry e) {
 		e.stopped = true;
 		cancelTimer(e);
+	}
+
+	/** Caller holds the lock. */
+	private void discard(Entry e) {
+		halt(e);
+		if (e.running) {
+			e.removed = true; // finish() unloads it
+		} else {
+			entries.remove(e.job.id());
+		}
 	}
 
 	private void abort(Entry e, long run) {
@@ -299,6 +340,10 @@ public final class CronScheduler {
 	private void finish(Entry e) {
 		synchronized (lock) {
 			e.running = false;
+			if (e.removed) {
+				entries.remove(e.job.id(), e);
+				return;
+			}
 			if (closed || e.stopped) {
 				return;
 			}
@@ -362,7 +407,7 @@ public final class CronScheduler {
 
 	private Entry requireEntry(Long id) {
 		Entry e = entries.get(Objects.requireNonNull(id, "jobId"));
-		if (e == null) {
+		if (e == null || e.removed) {
 			throw new IllegalArgumentException("No such registered job: " + id);
 		}
 		return e;
@@ -394,6 +439,7 @@ public final class CronScheduler {
 		ScheduledFuture<?> timer;
 		boolean running;
 		boolean stopped;
+		boolean removed; // unloaded, but the current run is still active
 		long token; // identifies the valid timer task
 		long runNumber;
 		Thread worker; // set while job.run() executes

@@ -15,14 +15,14 @@ Ein kleiner, threadsicherer In-Memory-Cron-Scheduler für Java. Ein Timer-Thread
 <dependency>
     <groupId>org.mocken.scheduler</groupId>
     <artifactId>simple-job-scheduler</artifactId>
-    <version>0.0.1</version>
+    <version>0.0.2</version>
 </dependency>
 ```
 
 Gradle:
 
 ```groovy
-implementation 'org.mocken.scheduler:simple-job-scheduler:0.0.1'
+implementation 'org.mocken.scheduler:simple-job-scheduler:0.0.2'
 ```
 
 ## Schnellstart
@@ -76,6 +76,7 @@ Der Timer-Thread hält die JVM am Leben, bis `close()` aufgerufen wird.
 | `start(id)` | angehaltenen Job fortsetzen |
 | `stop(id)` | keine weiteren Läufe, ein laufender arbeitet zu Ende |
 | `stop(id, abortAfterMillis)` | wie oben, unterbricht den Lauf nach der angegebenen Zeit |
+| `remove(id)`, `remove(id, abortAfterMillis)` | Job entladen, ein laufender Durchlauf wird wie bei `stop` behandelt |
 | `reschedule(id, ausdruck)` | Zeitplan ändern |
 | `close()` | endgültig herunterfahren |
 
@@ -84,6 +85,7 @@ Der Timer-Thread hält die JVM am Leben, bis `close()` aufgerufen wird.
 ## Verhalten
 
 - **Keine Überlappung:** Ein Job läuft nie zweimal gleichzeitig. Verschiedene Jobs laufen ohne Obergrenze parallel.
+- **Löschen:** Ein gelöschter Job verschwindet sofort aus `jobs()`. Seine ID ist erst nach Ende eines laufenden Durchlaufs wieder frei, vorher wirft `register` eine `IllegalStateException`.
 - **Verpasste Termine** werden nicht nachgeholt.
 - **Fehler** werden über `System.Logger` geloggt. Der Job bleibt eingeplant.
 - **Unterbrechen** ist kooperativ. Ein Job, der den Interrupt ignoriert, läuft weiter.
