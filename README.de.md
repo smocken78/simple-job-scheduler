@@ -22,7 +22,7 @@ Ein kleiner, threadsicherer In-Memory-Cron-Scheduler für Java. Ein Timer-Thread
 Gradle:
 
 ```groovy
-implementation 'org.mocken.scheduler:simple-job-scheduler:0.0.2'
+implementation 'org.mocken.scheduler:simple-job-scheduler:0.0.3'
 ```
 
 ## Schnellstart

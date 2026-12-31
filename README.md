@@ -22,7 +22,7 @@ A small, thread-safe in-memory cron scheduler for Java. One timer thread, one vi
 Gradle:
  
 ```groovy
-implementation 'org.mocken.scheduler:simple-job-scheduler:0.0.2'
+implementation 'org.mocken.scheduler:simple-job-scheduler:0.0.3'
 ```
  
 ## Quick start
