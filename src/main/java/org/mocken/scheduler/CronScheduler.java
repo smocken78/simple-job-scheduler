@@ -300,6 +300,7 @@ public final class CronScheduler {
 			}
 			e.timer = null;
 			e.running = true;
+			e.lastExecution = Instant.now();
 			e.runNumber++;
 			e.abortRequested = false;
 			workers.execute(() -> execute(e));
@@ -401,8 +402,21 @@ public final class CronScheduler {
 
 	private static JobSnapshot snapshotOf(Entry e) {
 		JobState state = e.stopped ? JobState.STOPPED : e.running ? JobState.RUNNING : JobState.SCHEDULED;
-		return new JobSnapshot(e.job.id(), e.job.name(), e.expression, state, e.running,
-				state == JobState.SCHEDULED ? e.due : null);
+		return new JobSnapshot(e.job.id(), e.job.name(), e.expression, state, e.running, nextOf(e, state),
+				e.lastExecution);
+	}
+
+	/** Caller holds the lock. */
+	private static Instant nextOf(Entry e, JobState state) {
+		return switch (state) {
+		case SCHEDULED -> e.due;
+		// not armed: calculate like finish(), occurrences during the run are skipped
+		case RUNNING -> {
+			Instant now = Instant.now();
+			yield nextAfter(e.schedule, e.zone, now.isAfter(e.due) ? now : e.due).orElse(null);
+		}
+		case STOPPED -> null;
+		};
 	}
 
 	private Entry requireEntry(Long id) {
@@ -436,6 +450,7 @@ public final class CronScheduler {
 		String expression;
 		Schedule schedule;
 		Instant due;
+		Instant lastExecution; // null until the first run
 		ScheduledFuture<?> timer;
 		boolean running;
 		boolean stopped;

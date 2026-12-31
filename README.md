@@ -15,7 +15,7 @@ A small, thread-safe in-memory cron scheduler for Java. One timer thread, one vi
 <dependency>
     <groupId>org.mocken.scheduler</groupId>
     <artifactId>simple-job-scheduler</artifactId>
-    <version>0.0.2</version>
+    <version>0.0.3</version>
 </dependency>
 ```
  
