@@ -338,24 +338,50 @@ public final class CronScheduler {
 		}
 	}
 
+	/**
+	 * Plans the next run. The cron calculation happens outside the lock; the job
+	 * counts as running until then, so nobody else arms it meanwhile.
+	 */
 	private void finish(Entry e) {
-		synchronized (lock) {
-			e.running = false;
-			if (e.removed) {
-				entries.remove(e.job.id(), e);
-				return;
+		while (true) {
+			Schedule schedule;
+			Instant after;
+			synchronized (lock) {
+				if (e.removed || closed || e.stopped) {
+					e.running = false;
+					if (e.removed) {
+						entries.remove(e.job.id(), e);
+					}
+					return;
+				}
+				schedule = e.schedule;
+				// Never before the occurrence that just ran, even if the clock went back.
+				Instant now = Instant.now();
+				after = now.isAfter(e.due) ? now : e.due;
 			}
-			if (closed || e.stopped) {
-				return;
+			Optional<Instant> next = Optional.empty();
+			Throwable failure = null;
+			try {
+				next = nextAfter(schedule, e.zone, after);
+			} catch (Throwable t) {
+				failure = t;
 			}
-			// Never before the occurrence that just ran, even if the clock went back.
-			Instant now = Instant.now();
-			Instant after = now.isAfter(e.due) ? now : e.due;
-			e.stopped = true; // remains so if there is no next occurrence
-			nextAfter(e.schedule, e.zone, after).ifPresent(next -> {
-				e.stopped = false;
-				arm(e, next);
-			});
+			synchronized (lock) {
+				boolean idle = e.removed || closed || e.stopped;
+				if (!idle && e.schedule != schedule) {
+					continue; // rescheduled meanwhile
+				}
+				e.running = false;
+				if (e.removed) {
+					entries.remove(e.job.id(), e);
+				} else if (!idle) {
+					next.ifPresentOrElse(due -> arm(e, due), () -> e.stopped = true);
+				}
+			}
+			if (failure != null) {
+				report(e, failure);
+			}
+			return;
 		}
 	}
 
